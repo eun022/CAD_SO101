@@ -20,6 +20,7 @@ cube_pkg/_*.xml
 
 # 로컬 설정
 .claude/settings.local.json
+.claude/settings.json
 .vscode/
 
 # OS
