@@ -1,0 +1,22 @@
+{
+    "_note": "실물 SO-101 -> MuJoCo 관절각 보정 (real/bus.py). wrist_roll_zero = MuJoCo 손목 돌리기 0도 자세(옆에서 집게가 V자)일 때 모터 값, 2026-11-30 사용자 맞춤 / 2026-11-30 손목 돌리기 offset 1431 -> -143로 바꿔 3078 -> 556",
+    "port": "COM19",
+    "wrist_roll_zero": 556,
+    "sign": {
+        "shoulder_pan": 1,
+        "shoulder_lift": 1,
+        "elbow_flex": 1,
+        "wrist_flex": 1,
+        "wrist_roll": 1,
+        "gripper": 1
+    },
+    "park_raw": [
+        2080,
+        881,
+        3144,
+        804,
+        1077,
+        2655
+    ],
+    "_note_park": "2026-11-30 사용자가 예쁘게 접어 둔 자세 (도: pan -0.7, lift -98.7, elbow 96.4, wflex -108.9, roll 45.8, gripper 57). real/follower._park 목표"
+}

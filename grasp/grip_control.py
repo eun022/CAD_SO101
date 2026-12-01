@@ -89,9 +89,15 @@ class GripController:
     F_MIN, F_MAX = 0.25, 1.2   # N
     HOLD_LOW, HOLD_STEP = 0.8, 0.05e-3  # 유지 중 0.5초 평균 힘이 목표의 80% 미만이면 0.1초마다 0.05mm 더 조임
     REDO = 0.4         # 유지 중 0.5초 평균 힘이 목표의 40% 미만이면 판단 취소, 다시 닫기
+    HOLD_HIGH = 1.3    # 목표 힘 모드: 유지 중 0.5초 평균이 목표의 130% 넘으면 0.1초마다 0.05mm 풀기
+
+    LR_MIN = 12.0      # 강성을 알 때 접촉 판단: 제곱오차 감소 / 노이즈 분산 (25면 판단이 늦어 더 찌그러짐, 2026-11-18 조정)
+    RATE_PRIOR = 0.1   # rad/s, 강성을 알 때 닫는 속도 (0.3이면 판단 전에 더 들어가 오히려 더 찌그러짐: 노이즈 0.5N soft/medium/hard 3.02/2.64/1.92mm vs 0.1에서 2.29/1.55/1.19mm)
 
     def __init__(self, jaw, sigma=0.5, q_closed=-0.17):
         self.jaw, self.sigma, self.q_closed = jaw, sigma, q_closed
+        self.prior = None  # set_prior로 정함 (reset해도 유지)
+        self.force_goal = None  # set_force_target으로 정함 (reset해도 유지)
         self.reset()
 
     def reset(self):
@@ -104,6 +110,65 @@ class GripController:
         self.q_cmd = None
         self.n_hold = 0
         self.redo = 0  # 판단 취소 횟수 (표시/기록용)
+
+    def set_prior(self, k_grip, f_target, name=""):
+        """미리 눌러 보고 판별한 물체 종류의 잡기 설정 (2026-11-18, 눌러 보기 -> 잡기).
+        k_grip: 그 종류의 잡기 실효 강성 (N/m, 턱 닫힘 거리 기준), f_target: 목표 힘 (N). None이면 해제(잡으면서 추정)"""
+        self.prior = None if k_grip is None else dict(k=float(k_grip), f=float(f_target), name=name)
+
+    def _closing_with_prior(self):
+        """강성을 알 때: 접촉 위치 p0 하나만 맞춤 (f = k*max(0, p-p0), k 고정) -> 적은 샘플로 판단, 목표 = p0 + F/k"""
+        if len(self.samples) < 6:
+            return
+        P = np.array([s[0] for s in self.samples])
+        F = np.array([s[1] for s in self.samples])
+        k = self.prior["k"]
+        P0 = np.linspace(P.min() - 1e-4, P.max(), 300)
+        H = np.maximum(0.0, P[None, :] - P0[:, None])
+        SSE = ((F[None, :] - k * H) ** 2).sum(axis=1)
+        i = int(np.argmin(SSE))
+        p0 = float(P0[i])
+        lr = (float(F @ F) - float(SSE[i])) / self.sigma ** 2  # '접촉 있음'이 '없음'보다 나은 정도 (노이즈 분산 단위)
+        p_now = self.ph[-1][1]
+        n_in = int((P > p0).sum())
+        if lr > self.LR_MIN and n_in >= 4 and p_now - p0 > 0.3e-3:
+            self.k, self.k_std, self.p0 = k, 0.0, p0
+            self.f_target = self.prior["f"]
+            d_t = min(self.f_target / k, self.D_MAX)
+            self.p_target = max(p0 + d_t, min(p_now, p0 + self.D_MAX))  # 되돌아가지 않음
+            self.state = "approach" if p_now < self.p_target else "hold"
+        elif p_now - p0 > self.D_MAX and lr > self.LR_MIN / 2:
+            self.k, self.k_std, self.p0 = k, 0.0, p0
+            self.f_target = self.prior["f"]
+            self.p_target, self.state = p0 + self.D_MAX, "hold"
+
+    def set_force_target(self, f_target, why=""):
+        """눌러 보기로 정한 '잡는 힘 상한'까지만 조이기 (2026-11-18, 변형률 기준). None이면 해제.
+        닫다가 (접촉 증거 + 최근 12개 평균 힘 >= 목표) 이면 그 자리 유지. 유지 중 0.5초 평균이
+        목표의 80% 미만이면 조금 더 조이고, 130% 넘으면 조금 풀어 줌 (찌그러짐 방지). D_MAX 깊이 상한은 그대로"""
+        self.force_goal = None if f_target is None else dict(f=float(f_target), why=why)
+
+    def _closing_to_force(self):
+        if len(self.samples) < 12:
+            return
+        P = np.array([s[0] for s in self.samples])
+        F = np.array([s[1] for s in self.samples])
+        f12 = float(np.mean(F[-12:]))
+        r = hinge_fit(P, F)
+        if r is None:
+            return
+        k, p0, k_std, _ = r
+        p_now = self.ph[-1][1]
+        contact = k > 0 and k / max(k_std, 1e-9) > 2.0 and int((P > p0).sum()) >= 4
+        # 목표 힘은 노이즈로 구분할 수 있는 크기 이상 (2026-11-23: 0.2N 목표 vs 노이즈 0.5N -> 닿기 전 '다 잡음' 판정 후
+        # 유지 중 조였다 풀었다 반복). 기본 방식의 힘 증거 조건과 같은 3시그마/sqrt(12) (노이즈 0.5N이면 0.43N)
+        f_t = max(self.force_goal["f"], 3.0 * self.sigma / np.sqrt(12), self.F_MIN)
+        contact = contact and k / max(k_std, 1e-9) > self.CONF and int((P > p0).sum()) >= self.MIN_IN
+        if contact and (f12 >= f_t or p_now - p0 > self.D_MAX):
+            self.k, self.k_std, self.p0 = k, k_std, p0
+            self.f_target = f_t
+            self.p_target = min(p_now, p0 + self.D_MAX)
+            self.state = "hold"
 
     def start(self, t, q_now):
         self.reset()
@@ -134,12 +199,25 @@ class GripController:
                 # 유지 0.5초 평균이 목표의 40%도 안 됨 = 노이즈 때문에 너무 일찍 판단한 것 -> 다시 닫으며 추정 계속
                 # (2026-11-18 시험: 특정 노이즈 패턴에서 패드 0.3~0.6mm일 때 판단 -> 힘 0.01N으로 들기 실패)
                 self.state, self.n_hold, self.redo = "closing", 0, self.redo + 1
+                if self.prior is not None or self.force_goal is not None:  # 옛 샘플을 버려야 같은 판단을 반복하지 않음
+                    self.samples = self.samples[-12:]
                 return
             if self.n_hold >= 30 and self.n_hold % 6 == 0 and f30 < self.HOLD_LOW * self.f_target \
                     and self.p_target < self.p0 + self.D_MAX:
                 self.p_target = min(self.p_target + self.HOLD_STEP, self.p0 + self.D_MAX)
+            elif self.force_goal is not None and self.n_hold >= 30 and self.n_hold % 6 == 0 \
+                    and f30 > self.HOLD_HIGH * self.f_target:  # 목표 힘 모드: 넘치면 조금 풀기
+                self.p_target -= self.HOLD_STEP
             return
-        if self.state != "closing" or len(self.samples) < 8:
+        if self.state != "closing":
+            return
+        if self.force_goal is not None:
+            self._closing_to_force()
+            return
+        if self.prior is not None:
+            self._closing_with_prior()
+            return
+        if len(self.samples) < 8:
             return
         P = np.array([s[0] for s in self.samples])
         F = np.array([s[1] for s in self.samples])
@@ -177,7 +255,7 @@ class GripController:
         if self.state == "idle":
             return None
         if self.state == "closing":  # 턱이 큐브 크기보다 넓게 열려 있는 동안(q > q_ref)은 빠르게
-            rate = self.FAST_RATE if self.q_cmd > self.jaw.q_ref else self.RATE
+            rate = self.FAST_RATE if self.q_cmd > self.jaw.q_ref else (self.RATE_PRIOR if self.prior else self.RATE)
             self.q_cmd = max(self.q_closed, self.q_cmd - rate * 0.001)
         elif self.state == "approach":
             q_t = self.jaw.q(self.p_target)

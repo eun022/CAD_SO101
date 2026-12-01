@@ -23,7 +23,9 @@ import time
 import mujoco
 import numpy as np
 
-F_HARD_MAX = 3.5  # N, Minverse 출력 상한 (2026-11-18 사용자 결정 2N -> 3.5N, 장치 최대 약 4N). 인자로도 이보다 크게 못 함
+F_HARD_MAX = 4.0  # N, Minverse 명령 상한. 2026-11-18 사용자 결정 2N -> 3.5N, 2026-11-30 사용자 결정 3.5N -> 8N -> 10N -> 5N -> 4N
+                  # (10N을 몇 초씩 보내자 장치가 스스로 힘을 뺀 것으로 보임, teleop_cube_20261130_232113)
+                  # ("장치가 어차피 막을 것" - 문서상 장치 클램프는 미확인, Haply 데모는 순간 11N까지 명령). 인자로도 이보다 크게 못 함
 NA_ADDR = ("127.0.0.1", 47101)
 NA_RESET = 0xFFFFFFFF
 BASELINE_S = 2.0
@@ -73,6 +75,7 @@ class NAClient:
         self.seq = 0
         self.force_raw = np.zeros(3)
         self.gate = 0.0
+        self.tau = np.zeros(6)
         self.last_reply = None
         self.t0 = None
         self.base_sum, self.base_n = np.zeros(3), 0
@@ -101,6 +104,8 @@ class NAClient:
                 break
             v = np.frombuffer(pkt, "<f4", offset=4)
             self.force_raw, self.gate = v[:3].astype(float), float(v[3])
+            if len(v) >= 10:
+                self.tau = v[4:10].astype(float)   # NA 관절 토크 추정 (N·m, 모터가 내는 토크)
             self.last_reply = time.perf_counter()
             if self.baseline is None and self.t0 is not None:
                 self.base_sum += self.force_raw
@@ -173,34 +178,52 @@ class ContactRenderer:
         self.wall = 0.0  # '갈 수 없는 곳' 벽 안으로 들어간 거리 (로봇 m)
         self.f = np.zeros(3)
         self.k_obj = None  # 공유받은 물체 강성 (N/m, set_object_stiffness)
+        self.geo = False  # 접촉면을 바깥에서 받은 상태 (update의 surface)
+        self.k_cur = k_h  # 지금 쓰는 접촉 스프링 (N/m, Minverse 기준)
 
     def set_object_stiffness(self, k_n_per_m):
         """강성 인지 파지(grasp/)에서 추정한 물체 강성 공유 (2026-11-18). 지금은 저장만 하고 렌더링 스프링은 --k 그대로
         (Minverse 스프링으로 옮기는 규칙은 아직 미정: 물체 강성은 수백~수천 N/m, Minverse는 안정 범위가 따로 있음)"""
         self.k_obj = float(k_n_per_m)
 
-    def update(self, f_contact, tip, goal, hand_vel, enable=True, hand=None, pen=None):
+    def update(self, f_contact, tip, goal, hand_vel, enable=True, hand=None, pen=None, surface=None):
         """hand: 손이 원하는 로봇 목표(속도 제한 전, 작업 상자로만 자름). 없으면 goal
         pen: '로봇이 갈 수 없는 곳' 벽 (2026-11-18) = 로봇이 갈 수 있는 점 - 손이 원하는 점 (로봇 좌표 m).
-             작업 상자 밖 + IK가 닿지 못하는 곳. 접촉 여부와 무관하게 같은 스프링으로 되밀어 줌"""
+             작업 상자 밖 + IK가 닿지 못하는 곳. 접촉 여부와 무관하게 같은 스프링으로 되밀어 줌
+        surface: (평면 위 점, 바깥 법선, 스프링 N/m) - 물체 표면을 알 때 (2026-11-23, 시뮬레이션 큐브 윗면).
+             힘으로 접촉을 알아채는 지연(손을 빨리 내리면 5~30mm 늦게 켜짐) 없이 표면에서 바로 시작하고,
+             스프링을 물체마다 다르게 (예전엔 모든 물체가 같은 600 N/m라 soft/hard 느낌이 같았음)"""
         hand = goal if hand is None else hand
         fn = float(np.linalg.norm(f_contact))
         self.mag += self.a_m * (fn - self.mag)
         if fn > 1e-6:  # 법선 방향은 힘이 있을 때만 갱신 (크기 가중)
             self.nf += self.a_n * (f_contact / max(fn, self.ON_N) - self.nf)
-        if not self.in_contact:
-            self.on_t = self.on_t + self.dt if self.mag > self.ON_N else 0.0
-            if self.on_t >= self.ON_S:
-                self.in_contact, self.off_t = True, 0.0
-                self.plane0 = goal.copy()  # 접촉 시작 순간 목표 위치 = 평면 위의 점 (목표 기준)
-        n = self.nf / np.linalg.norm(self.nf) if np.linalg.norm(self.nf) > 1e-6 else np.zeros(3)
-        # 깊이는 '손'으로 잼 (2026-11-18): 예전엔 속도 제한된 로봇 목표(goal)로 재서, 손이 더 깊이 들어가도
-        # 목표가 따라오지 못하면 깊이가 늘지 않음 -> 손이 그냥 통과
-        self.depth = max(0.0, float((self.plane0 - hand) @ n)) if self.in_contact else 0.0
-        if self.in_contact:
-            self.off_t = 0.0 if self.mag > self.OFF_N else self.off_t + self.dt
-            if self.off_t > self.OFF_S:
-                self.in_contact, self.on_t = False, 0.0
+        k_c = self.k
+        if surface is not None:
+            p_s, n_s, k_c = surface
+            self.geo = True
+            self.plane0 = np.asarray(p_s, float).copy()
+            self.nf = np.asarray(n_s, float).copy()
+            n = self.nf
+            self.depth = max(0.0, float((self.plane0 - hand) @ n))
+            self.in_contact, self.on_t, self.off_t = self.depth > 0, 0.0, 0.0
+        else:
+            if self.geo:  # 표면 밖으로 벗어남 -> 힘 기반 판정으로 처음부터
+                self.geo, self.in_contact, self.on_t = False, False, 0.0
+            if not self.in_contact:
+                self.on_t = self.on_t + self.dt if self.mag > self.ON_N else 0.0
+                if self.on_t >= self.ON_S:
+                    self.in_contact, self.off_t = True, 0.0
+                    self.plane0 = goal.copy()  # 접촉 시작 순간 목표 위치 = 평면 위의 점 (목표 기준)
+            n = self.nf / np.linalg.norm(self.nf) if np.linalg.norm(self.nf) > 1e-6 else np.zeros(3)
+            # 깊이는 '손'으로 잼 (2026-11-18): 예전엔 속도 제한된 로봇 목표(goal)로 재서, 손이 더 깊이 들어가도
+            # 목표가 따라오지 못하면 깊이가 늘지 않음 -> 손이 그냥 통과
+            self.depth = max(0.0, float((self.plane0 - hand) @ n)) if self.in_contact else 0.0
+            if self.in_contact:
+                self.off_t = 0.0 if self.mag > self.OFF_N else self.off_t + self.dt
+                if self.off_t > self.OFF_S:
+                    self.in_contact, self.on_t = False, 0.0
+        self.k_cur = k_c
         hv = np.asarray(hand_vel, float)
         f_h = np.zeros(3)
         # 표면은 밀기만 하고 당기지 않음 (2026-11-18, 사용자 "짚고 뗄 때 찐득하게 떼짐"):
@@ -208,9 +231,9 @@ class ContactRenderer:
         # 손을 표면 쪽으로 끌어당김. 이제 법선 방향 힘 = max(0, 스프링 + 감쇠), 옆 방향 감쇠 없음
         if self.in_contact and self.UNILATERAL:
             nh = self.Rt @ n
-            f_h += max(0.0, self.k * (self.depth / self.s) - self.b * float(hv @ nh)) * nh if self.depth > 0 else 0.0
+            f_h += max(0.0, k_c * (self.depth / self.s) - self.b * float(hv @ nh)) * nh if self.depth > 0 else 0.0
         elif self.in_contact:  # 예전 방식 (비교용)
-            f_h += self.k * (self.depth / self.s) * (self.Rt @ n) - self.b * hv
+            f_h += k_c * (self.depth / self.s) * (self.Rt @ n) - self.b * hv
         self.wall = 0.0
         if pen is not None:
             pen = np.asarray(pen, float)
@@ -235,6 +258,8 @@ class ContactRenderer:
 
 def force_msg(device_id, f):
     f = np.asarray(f, float)
+    if f.shape != (3,) or not np.all(np.isfinite(f)):  # NaN/무한대/모양 이상 -> 0N (크기 비교는 NaN을 못 거름, 2026-11-18)
+        f = np.zeros(3)
     nrm = np.linalg.norm(f)
     if nrm > F_HARD_MAX:  # 마지막 방어선
         f = f * (F_HARD_MAX / nrm)

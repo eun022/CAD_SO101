@@ -1,4 +1,4 @@
-﻿"""
+"""
 그리퍼 제어 비교 (cad2026, 헤드리스, 2026-11-18)
 
 시나리오: 큐브 옆에 그리퍼를 내려 놓음 -> 잡기 -> 0.5초 안정 -> 1초에 걸쳐 10cm 들어 올림 -> 1초 유지
@@ -37,7 +37,8 @@ LIFT = 0.10
 GOAL = np.array([0.25 - 0.015 - 0.0015, 0.0, 0.060])
 
 
-def trial(level, method, sigma=0.0, seed=0):
+def trial(level, method, sigma=0.0, seed=0, prior=None):
+    """prior: (grip_k, f_target) - 미리 눌러 보고 판별한 종류의 잡기 설정 (None이면 잡으면서 추정)"""
     rng = np.random.default_rng(seed * 101 + 5)
     m = T.load_scene(level)
     m.site_pos[m.site("gripperframe").id] = T.FIXED_JAW_TIP
@@ -66,6 +67,8 @@ def trial(level, method, sigma=0.0, seed=0):
     sid = m.site("gripperframe").id
     jaw = JawGeometry(m)
     gc = GripController(jaw, sigma=max(sigma, 0.1))
+    if prior is not None:
+        gc.set_prior(*prior)
     f6 = np.zeros(6)
     u_dir = None
     t_grip = 2.0                       # 내려온 뒤 잡기 시작
