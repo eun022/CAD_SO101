@@ -227,9 +227,13 @@ class RealFollower:
             t_next += dt
             time.sleep(max(0.0, t_next - time.time()))
 
-    def _move(self, goal, joints, t_max=6.0):
-        """지정 관절만 goal로 천천히 (안전 구간 무시 - 주차 전용)."""
+    def _move(self, goal, joints, t_max=None):
+        """지정 관절만 goal로 천천히 (안전 구간 무시 - 주차 전용).
+        제한 시간은 거리에 맞춤 (2026-12-02: 고정 6초 = 0.4 rad/s로 137°까지라, 팔꿈치 187°·손목 166°가 덜 접힘)."""
         bus = self.bus; dmax = START_RATE / C2R / HZ; t0 = time.time()
+        if t_max is None:
+            dist = float(np.abs((goal - self.cmd_raw)[joints]).max()) * C2R   # rad
+            t_max = dist / START_RATE * 1.3 + 2.0
         while time.time() - t0 < t_max:
             d = np.zeros(6); d[joints] = (goal - self.cmd_raw)[joints]
             if np.abs(d).max() < 1: break

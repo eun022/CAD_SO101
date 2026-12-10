@@ -389,7 +389,8 @@ def main():
     # 위치 결합 (실물 모드 기본): 실물 끝이 시뮬 끝을 못 따라오면 그 차이만큼 손을 실물 쪽으로 (무게에 처짐, 막힘이 느껴짐)
     # 위치 결합: 실물 끝과 Minverse 커서(시뮬 끝)가 COUPLE_DB 넘게 다르면 커서를 실물 쪽으로.
     #  2026-11-30 "두 번째 거 하지 마"를 결합으로 오해해 껐다가, 사용자 "실물 위치로 커서가 가려고 해야" -> 다시 기본 켬. --no-couple로 끔
-    couple_k = 0.0 if (not real_port or "--no-couple" in sys.argv) else arg("--couple-k", COUPLE_K, float)
+    #  2026-12-02 사용자 "이상한 힘 넣지 말자, NA 힘만 느끼고 싶어" -> 기본 끔. --couple로 켬
+    couple_k = arg("--couple-k", COUPLE_K, float) if (real_port and "--couple" in sys.argv) else 0.0
     if na_out not in ("tau", "force"):
         raise SystemExit("--na-out는 tau / force 중 하나")
     tauf = None
