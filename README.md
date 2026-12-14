@@ -1,7 +1,7 @@
 # CAD_SO101
 
 NeuralActuator 기반 센서리스 햅틱 텔레오퍼레이션: SO-101 (MuJoCo 시뮬레이션) + Haply Minverse.
-자세한 진행 기록과 결정 사항은 [CLAUDE.md](CLAUDE.md)에 있습니다.
+자세한 진행 기록과 결정 사항은 [CLAUDE.md](CLAUDE.md)에 있습니다. 1차 결과 보고서: [docs/report_1st_2026-12-14.md](docs/report_1st_2026-12-14.md)
 
 ## 현재 상태 (1차 완성본, 2026-12-14)
 
