@@ -11,7 +11,7 @@ NeuralActuator 기반 센서리스 햅틱 텔레오퍼레이션: SO-101 (MuJoCo 
 |---|---|---|
 | Minverse -> 시뮬 SO-101 -> 실물 SO-101 위치 추종 (멀티턴, 목줄 20°, 관절 1 rad/s) | 됨 | - |
 | 실물 받침대(앞 16.5~31.5cm, 폭 22cm, 높이 7cm)를 시뮬에 넣고 누르면 Minverse에 반발력 | 됨 (떨림 없음) | **시뮬 형상** (고정 평면 스프링 + 감쇠) - NA 아님 |
-| 실물로 물체를 잡고 들면 Minverse에 무게 | 됨 (120g 물체 "잘 느껴짐") | **NeuralActuator** 무게 출력 (b 직전 기준, x2.0) |
+| 실물로 물체를 잡고 들면 Minverse에 무게 | 됨 (120g 물체 "잘 느껴짐") | **NeuralActuator** 무게 출력 (b 직전 기준, 데모는 x5 = `--na-weight-gain 5`, 코드 기본 x2.0) |
 | NA 힘 조절 잡기: 말랑한 물체는 살살, 무거운 물체는 꽉 | 됨 (말랑 TPU 물체 덜 찌그러짐, 120g 꽉 쥠) | 그리퍼 서보 속도(닿음) + **NeuralActuator** 무게(꽉 쥘지) |
 | 실물로 누르는/부딪히는 힘을 NA로 추정해 Minverse에 | **안 됨** | NA(SO-101 체크포인트)는 페이로드 무게만 학습 - 누름에 반응 없음 |
 | 좌우(yaw) 방향 반영 | 안 됨 | SO-101이 5축이라 불가 (팔 평면 밖 각도 중앙 12°) |
@@ -67,7 +67,7 @@ git -C external/Dynamics-Modeling sparse-checkout set NeuralActuator
 
 ```powershell
 python teleop/run.py --force-src sim   # 조작 + 힘 피드백 (Minverse 힘 출력 - 장치를 잡은 상태에서)
-python teleop/run.py --real COM10 --force-src sim   # 실물 데모 (NA 서버 먼저, --na-weight-gain, --no-platform)
+python teleop/run.py --real COM10 --force-src sim --na-weight-gain 5   # 실물 데모 (NA 서버 먼저, --na-weight-gain, --no-platform)
 python render/dataset.py               # (3) 비교용 데이터 생성
 python render/compare.py               # 렌더링 4종 비교
 python grasp/eval_stiffness.py         # 강성 추정 정확도
