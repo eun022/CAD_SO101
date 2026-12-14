@@ -31,6 +31,8 @@ git -C external/Dynamics-Modeling sparse-checkout set NeuralActuator
 # 체크포인트: Hugging Face frankzydou/NeuralActuator 의 so101_weight*.pkl -> external/Dynamics-Modeling/NeuralActuator/checkpoints/
 ```
 
+실물 SO-101 캘리브레이션: `real/bus.py`는 LeRobot 캘리브레이션(`~/.cache/huggingface/lerobot/calibration/robots/so_follower/so101_follower.json`)을 먼저 찾고, 없으면 저장소의 `config/so101_follower.json`(같은 로봇 사본)을 씁니다.
+
 ## 환경
 
 - `cad2026` (Python 3.12): mujoco 3.17.0, numpy, matplotlib, websockets - 시뮬레이션, 텔레오퍼레이션, 비교

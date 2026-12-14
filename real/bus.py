@@ -13,6 +13,8 @@ import scservo_sdk as scs
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CAL_PATH = os.path.join(os.path.expanduser("~"), ".cache", "huggingface", "lerobot", "calibration",
                         "robots", "so_follower", "so101_follower.json")
+if not os.path.exists(CAL_PATH):  # 다른 PC: LeRobot 캘리브레이션이 없으면 저장소 사본 (같은 로봇 기준, 2026-12-14)
+    CAL_PATH = os.path.join(ROOT, "config", "so101_follower.json")
 NAMES = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper"]
 REAL_CFG = os.path.join(ROOT, "config", "so101_real.json")
 _cfg = json.load(open(REAL_CFG, encoding="utf-8")) if os.path.exists(REAL_CFG) else {}
