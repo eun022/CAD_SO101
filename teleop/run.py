@@ -82,6 +82,11 @@ W_PITCH_LIST = (2.0, 0.2, 0.02)  # m/rad, 앞에서부터 시도 (한 번에 약
 # 관절 명령 보호 (실물 SO-101에도 그대로 쓸 수 있게): 한계에서 여유를 두고, 관절별 속도 제한
 JOINT_MARGIN = 0.05  # rad
 JOINT_RATE = 3.0  # rad/s (IK 해는 10ms에 0.068rad = 6.8rad/s까지 튐)
+# --real: 시뮬 관절 속도를 실물 따라가기 속도(real/follower.RATE 1.0 rad/s)에 맞춤 (2026-12-14, 사용자 "시뮬레이션이 더 빨라서
+#  로봇이 힘을 받는 느낌이 안 남": 시뮬이 3배 빨리 받침대에 먼저 닿아 실물보다 힘이 먼저 옴)
+REAL_JOINT_RATE = 1.0
+NA_WEIGHT_GAIN_DEFAULT = 2.0  # --real --force-src sim: NA 무게 배율. 2026-12-14 120g 물체: 2.7배(1.5~2.1N)는 "잘 느껴지는데 좀 무거움" -> 사용자 선택 2.0 (NA z 추정은 실제의 약 1/2.7, 실행마다 -0.43~-0.7N로 흔들림)
+NA_TRUE_GAIN = 2.7  # NA 무게 z -> 실제 무게 (2026-12-14 120g: NA -0.43N vs 실제 1.18N). 실물 그리퍼 힘 조절(real/follower grip_w)에 씀
 # 힘 피드백 (2026-11-17): --force-src none(기본, 읽기 전용) / sim(MuJoCo 그리퍼 접촉력 정답) / na(NeuralActuator 추정)
 FORCE_SCALE_DEFAULT = 0.3  # 로봇 힘 1N -> Minverse 0.3N (처음엔 약하게)
 # 실물 위치 결합 (2026-11-30 사용자 "실물이 못 버티면 Minverse도 못 버텨야, 좌표를 한 곳에 고정시키듯"):
@@ -98,6 +103,7 @@ F_WEAK = 0.2        # N, 눌러 보기가 믿을 만하지 않을 때 잡는 힘
 F_GRIP_MAX = 3.0    # N, 잡는 힘 상한의 상한
 D_ALLOW = EPS_ALLOW * PAD_T
 CONTACT_B_DEFAULT = 3.0  # N·s/m, 접촉 중 감쇠 (튕김 에너지 흡수)
+REAL_CONTACT_B = 10.0    # N·s/m, --real 받침대 누르기 (2026-12-14: 3이면 6~11Hz로 떨림, 10에서 사용자 "줄었어")
 MAPPING = os.path.join(HERE, "config", "teleop_mapping.json")
 STYLUS_TIP = os.path.join(HERE, "config", "stylus_tip.json")  # 커서 -> 볼 끝 (calib/stylus_tip.py)
 STYLUS = os.path.join(HERE, "config", "stylus_orientation.json")
@@ -163,6 +169,7 @@ REACH_LO, REACH_HI = np.array([XS[0], YS[0], ZS[0]]), np.array([XS[-1], YS[-1], 
 # -> 이 천장 때문에 손을 조금만 들어도 벽 힘 2N이 걸렸음 (teleop_cube_20261118_151245.csv, 힘이 걸린 시간의 94%)
 REACH_HI = REACH_HI.copy()
 REACH_HI[2] = 0.36
+PLATFORM_SINK = 0.02  # m, --real 받침대: 작업 상자 아래 한계 = 받침대 가장 낮은 윗면 - 이 값
 GREEN = [0.1, 0.9, 0.2, 0.8]
 
 
@@ -280,11 +287,17 @@ def main():
             from real.bus import find_port
             real_port = find_port()
             print(f"실물 포트: {real_port}")
+    joint_rate = REAL_JOINT_RATE if real_port else JOINT_RATE
     force_src = arg("--force-src", "none")
     if force_src not in ("none", "sim", "na"):
         raise SystemExit("--force-src는 none / sim / na 중 하나")
     if real_port and force_src == "na":
         weight_gain = 0.0   # 실물 + NA: 손에 느끼는 힘은 NA 추정만 (시뮬 큐브 무게는 더하지 않음)
+    # 실물 + sim 힘 + NA 무게 (2026-12-14, 사용자 "이제 실물 물체를 잡을 때"): 받침대 누르기는 시뮬(윗면 평면),
+    #  b로 잡고 있는 동안의 무게는 NeuralActuator 추정(무게 출력, b 직전 0.5초 기준 뺀 아래 성분) x na_weight_gain.
+    #  NA 서버(na/server.py)가 없으면 무게만 0. --no-na-weight로 끔
+    na_weight = bool(real_port) and force_src == "sim" and "--no-na-weight" not in sys.argv
+    na_weight_gain = arg("--na-weight-gain", NA_WEIGHT_GAIN_DEFAULT, float)
     # 실물 + NA (2026-11-30 사용자 요청): 추정 힘을 배율 없이 그대로 보내고 Minverse 상한(3.5N)에서만 자름
     force_scale_default = 1.0 if (real_port and force_src == "na") else FORCE_SCALE_DEFAULT
     force_scale = arg("--force-scale", force_scale_default, float)
@@ -294,7 +307,7 @@ def main():
     if force_mode not in ("raw", "contact") or (force_mode == "contact" and force_src == "na"):
         raise SystemExit("--force-mode는 raw / contact (contact는 --force-src sim에서만)")
     k_h = arg("--k", CONTACT_K_DEFAULT, float)
-    b_h = arg("--b", CONTACT_B_DEFAULT, float)
+    b_h = arg("--b", REAL_CONTACT_B if real_port else CONTACT_B_DEFAULT, float)
     R = np.array(cfg["R_haply_to_robot"], float)
     hc, rc = np.array(cfg["haply_center_m"]), np.array(cfg["robot_center_m"])
     h_half = np.array(cfg["haply_half_range_m"])
@@ -329,7 +342,34 @@ def main():
     def to_robot(h):
         return np.clip(to_robot_raw(h), box_lo, box_hi)
 
-    m = mujoco.MjModel.from_xml_path(SCENE3) if n_cubes == 3 else load_scene(level)
+    platform = None
+    if real_port and n_cubes == 3:
+        # 실물 모드 장면 (2026-12-14, 사용자 선택 "실물 접촉이 느껴지는 데모"): 컴파일 전에 MjSpec으로 고침
+        #  (불러온 뒤 geom_size만 바꾸면 충돌 후보 판정용 BVH가 옛 크기로 남아 받침대 일부에서만 충돌함)
+        from real.bus import _cfg as real_cfg
+        spec = mujoco.MjSpec.from_file(SCENE3)
+        # 실물 받침대: config/so101_real.json platform 치수로 받침 블록 자리/크기 (--no-platform으로 끔)
+        platform = real_cfg.get("platform") if "--no-platform" not in sys.argv else None
+        if platform:
+            half = [platform["depth_m"] / 2, platform["width_m"] / 2, platform["height_m"] / 2]
+            xc, yc = platform["x_near_m"] + half[0], platform.get("y_center_m", 0.0)
+            fit = platform.get("surface_fit")
+            if fit:
+                # 윗면 = 실물에서 턱 끝을 대어 잰 정운동학 높이 평면 z = z0 + slope*x (관절 캘리브레이션 오차로 기울어 보임)
+                #  -> y축으로 기울인 상자, 윗면 가운데가 그 평면 위에 오게
+                th = -np.arctan(fit["slope_x"])            # +x가 내려가는 기울기 = y축 양의 회전
+                n = np.array([np.sin(th), 0.0, np.cos(th)])  # 기울인 상자의 윗면 법선
+                top = np.array([xc, yc, fit["z0_m"] + fit["slope_x"] * xc])
+                spec.body("block").pos = top - half[2] * n
+                spec.body("block").quat = [np.cos(th / 2), 0.0, np.sin(th / 2), 0.0]
+            else:
+                spec.body("block").pos = [xc, yc, half[2]]
+            spec.geom("block").size = half
+            spec.geom("block").rgba = [0.9, 0.6, 0.2, 0.6]
+        # 헤드리스 확인: 받침대 위 여러 곳에서 고정 턱 끝이 윗면 7.5cm에서 멈춤 (Menagerie 턱 끝 충돌 구 fixed_jaw_sph_tip*)
+        m = spec.compile()
+    else:
+        m = mujoco.MjModel.from_xml_path(SCENE3) if n_cubes == 3 else load_scene(level)
     d = mujoco.MjData(m)
     cubes = CubeForces(m, CUBE_PARAMS)
     j_lift = m.joint("shoulder_lift").id
@@ -353,6 +393,45 @@ def main():
             if m.geom_bodyid[gi] in hide:
                 m.geom_contype[gi] = 0; m.geom_conaffinity[gi] = 0; m.geom_rgba[gi, 3] = 0.0
         print("빈 장면: 받침 블록과 큐브를 숨기고 충돌을 끔 (바닥만 남음). 물체를 쓰려면 --with-objects")
+    # 실물 받침대 (2026-12-14): 위 MjSpec에서 자리/크기를 바꾼 받침 블록은 빈 장면에서도 보이고 닿게 되살림
+    #  -> 시뮬 로봇이 실물 받침대 윗면에서 막히고 그 접촉력이 Minverse로 (--force-src sim). 큐브는 숨긴 그대로
+    platform_surface = None
+    if platform:
+        _pf_fit = platform.get("surface_fit")
+        _pf_x0, _pf_x1 = platform["x_near_m"], platform["x_near_m"] + platform["depth_m"]
+        _pf_y0 = platform.get("y_center_m", 0.0) - platform["width_m"] / 2
+        _pf_y1 = _pf_y0 + platform["width_m"]
+        if _pf_fit:
+            _th = -np.arctan(_pf_fit["slope_x"])
+            _pf_n = np.array([np.sin(_th), 0.0, np.cos(_th)])
+        else:
+            _pf_n = np.array([0.0, 0.0, 1.0])
+
+        def platform_surface(p):
+            """손 목표 p(로봇 m)가 받침대 윗면 가로세로 안이면 (윗면 위 점, 바깥 법선, 스프링) - ContactRenderer surface"""
+            if not (_pf_x0 <= p[0] <= _pf_x1 and _pf_y0 <= p[1] <= _pf_y1):
+                return None
+            z = _pf_fit["z0_m"] + _pf_fit["slope_x"] * p[0] if _pf_fit else platform["height_m"]
+            if p[2] > z + 0.03:   # 윗면에서 3cm 넘게 위면 접촉 아님 (계산 생략)
+                return None
+            return (np.array([p[0], p[1], z]), _pf_n, k_h)
+
+    if platform:
+        g = m.geom("block").id
+        m.geom_contype[g] = 1; m.geom_conaffinity[g] = 1; m.geom_rgba[g] = [0.9, 0.6, 0.2, 0.6]
+        x0, x1 = platform["x_near_m"], platform["x_near_m"] + platform["depth_m"]
+        fit = platform.get("surface_fit")
+        top = (f"윗면 z {(fit['z0_m']+fit['slope_x']*x0)*100:.1f}(앞 {x0*100:.0f}cm) ~ {(fit['z0_m']+fit['slope_x']*x1)*100:.1f} cm"
+               f"(앞 {x1*100:.0f}cm), 실측 평면" if fit else f"윗면 z {platform['height_m']*100:.1f} cm")
+        print(f"실물 받침대: 앞 {x0*100:.0f}~{x1*100:.0f} cm, 좌우 {platform['width_m']*100:.0f} cm, {top} (끄려면 --no-platform)")
+        # 작업 상자 아래 한계를 받침대 가장 낮은 곳보다 PLATFORM_SINK 아래로 (상자 바닥 4cm가 먼 쪽 윗면 3.6cm보다 높으면
+        #  손이 받침대까지 못 내려가 접촉 대신 상자 벽만 느껴짐). 손이 윗면 아래로 들어간 깊이 = 접촉 스프링 깊이
+        z_low = min(fit["z0_m"] + fit["slope_x"] * x0, fit["z0_m"] + fit["slope_x"] * x1) if fit else platform["height_m"]
+        if box_lo[2] > z_low - PLATFORM_SINK:
+            box_lo[2] = z_low - PLATFORM_SINK
+            print(f"  작업 상자 아래 한계 -> {box_lo[2]*100:.1f} cm")
+    elif real_port:
+        print("실물 받침대 없음 (config/so101_real.json platform 또는 --no-platform) -> 시뮬레이션은 바닥만")
     pads = [j for c in CUBE.values() for j in c["pads"]]
     pad_adr = [(j.qposadr[0], j.dofadr[0]) for j in pads]
     if PAD_FIX:
@@ -367,7 +446,7 @@ def main():
     grip_bodies = {m.body(b).id for b in ("shoulder", "upper_arm", "lower_arm", "wrist", "gripper",
                                           "moving_jaw_so101_v1")}
     tel = SimTelemetry(m) if force_src == "na" else None
-    na = NAClient() if force_src == "na" else None
+    na = NAClient() if (force_src == "na" or na_weight) else None
     renderer = ForceRenderer(cfg["R_haply_to_robot"], force_scale, force_max, m.opt.timestep)
     contact = ContactRenderer(cfg["R_haply_to_robot"], s, k_h, b_h, force_max, m.opt.timestep)
     hand_v = np.zeros(3)
@@ -386,6 +465,7 @@ def main():
     if na_gate not in ("grip", "always"):
         raise SystemExit("--na-gate는 grip / always 중 하나")
     na_pre, na_grip_base = None, None
+    na_hold_t, na_hold_base = None, None   # NA 힘 조절 잡기: 실물 그리퍼가 잡은(hold) 뒤 기준
     # 위치 결합 (실물 모드 기본): 실물 끝이 시뮬 끝을 못 따라오면 그 차이만큼 손을 실물 쪽으로 (무게에 처짐, 막힘이 느껴짐)
     # 위치 결합: 실물 끝과 Minverse 커서(시뮬 끝)가 COUPLE_DB 넘게 다르면 커서를 실물 쪽으로.
     #  2026-11-30 "두 번째 거 하지 마"를 결합으로 오해해 껐다가, 사용자 "실물 위치로 커서가 가려고 해야" -> 다시 기본 켬. --no-couple로 끔
@@ -394,7 +474,7 @@ def main():
     if na_out not in ("tau", "force"):
         raise SystemExit("--na-out는 tau / force 중 하나")
     tauf = None
-    if real_port and force_src == "na":
+    if real_port and (force_src == "na" or na_weight):   # na_weight도 실물 NA 블록(기준 잡기·tau 기록)을 그대로 씀
         from real.tau_force import TauForce
         # --na-calib: 헛힘 보정 모드 (Minverse 힘 0, 자유 운동 중 치우침을 모아 끝날 때 config/na_tau_bias.json 저장)
         tauf = TauForce(m, m.site("gripperframe").id, recording=na_calib)   # site(고정 턱 끝)는 아래에서 옮긴 값을 같이 씀
@@ -514,6 +594,9 @@ def main():
                 na.reset()
                 print(f"NeuralActuator 서버 {'%s:%d' % ('127.0.0.1', 47101)} 사용 (먼저 na/server.py 실행). "
                       "처음 2초 평균을 기준으로 뺌 (그동안 아무것도 닿지 않게). 버튼 a = 기준 다시 잡기")
+                if na_weight:
+                    print(f"  NA 무게: b로 잡고 있는 동안 NA 추정 무게(b 누르기 직전 기준) x{na_weight_gain:g} 아래 방향 "
+                          "(--na-weight-gain, 끄려면 --no-na-weight)")
         print(f"배율 {s}, 로봇 목표 범위 {box_lo.round(3)} ~ {box_hi.round(3)} m")
         if n_cubes == 3:
             print("큐브 3개: 왼쪽(+y) soft, 가운데 medium, 오른쪽(-y) hard. 표시/기록은 그리퍼에 가장 가까운 큐브 기준")
@@ -529,7 +612,7 @@ def main():
                                  else "시작 자세 대비 상대 숙이기 (stylus_axis.json 없음)")
               + (", 비틀기는 상대값 (버튼 a로 기준 다시 잡기)" if ori else ""))
         print(f"방향 우선 (위치가 {POS_TOL*100:.0f}cm 넘게 벗어나면 방향을 양보), 관절 한계 여유 {JOINT_MARGIN} rad, "
-              f"관절 속도 {JOINT_RATE} rad/s 이하")
+              f"관절 속도 {joint_rate} rad/s 이하" + (" (실물 따라가기 속도에 맞춤)" if real_port else ""))
         print("위치 기준: " + (f"스타일러스 볼 끝 (커서에서 {tip_cfg['length_m']*1e3:.0f}mm, stylus_tip.json)" if tip_cfg
                              else "커서 위치 (stylus_tip.json 없음 -> haply_stylus_tip_probe.py로 측정하면 볼 끝 기준)"))
         m.geom_rgba[marker_geom] = GREEN
@@ -537,6 +620,13 @@ def main():
         if real_port:
             from real.follower import RealFollower
             real = RealFollower(real_port)
+            # 시뮬 손목 돌리기를 실물의 지금 각도에서 시작 (2026-12-14, 사용자 "전선이 꼬여서"): 비틀기는 시작 자세 대비
+            #  상대값이라 시작 때 실물 손목이 0도로 돌아가지 않음. 화면과 실물 손목 방향도 그대로 일치
+            q0 = real.bus.read_q()
+            if np.isfinite(q0[4]):
+                d.qpos[4] = d.ctrl[4] = float(np.clip(q0[4], j_lo[4], j_hi[4]))
+                mujoco.mj_forward(m, d)
+                print(f"[실물] 시뮬 손목 돌리기를 실물 각도 {np.degrees(d.ctrl[4]):.0f}도에서 시작")
             real.set_target(d.ctrl[:6])
             if not real.start():
                 real = None
@@ -747,7 +837,7 @@ def main():
                                      else np.zeros(3))
                     # 1kHz: 관절 한계 여유 -> 관절 속도 제한 (10ms마다 한꺼번에 움직이면 순간 속도가 5rad/s까지 튐)
                     q_new = np.clip(np.r_[q_ik, roll_cmd], j_lo, j_hi)
-                    dq_max = JOINT_RATE * m.opt.timestep
+                    dq_max = joint_rate * m.opt.timestep
                     if np.all(np.isfinite(q_new)):  # NaN이면 직전 명령 유지 (2026-11-18 상한 점검)
                         d.ctrl[:5] = np.clip(d.ctrl[:5] + np.clip(q_new - d.ctrl[:5], -dq_max, dq_max), j_lo, j_hi)
                     d.ctrl[5] = float(np.clip(grip_cmd, GRIP_CLOSED, GRIP_OPEN)) if np.isfinite(grip_cmd) else GRIP_OPEN
@@ -830,9 +920,21 @@ def main():
                                     f_na = src - na_grip_base
                                 if not grip:
                                     na_grip_base = None
+                            if na_weight and not stale:
+                                # NA 힘 조절 잡기 (2026-12-14): 실물 그리퍼가 '잡음'(hold) 0.3초 뒤 NA z를 기준으로 삼아
+                                # (그리퍼 부하가 NA 입력을 바꾸는 몫을 뺌) 그 뒤 아래로 더해진 만큼 x NA_TRUE_GAIN = 든 물체 무게(N)
+                                # -> real/follower가 무거우면 그리퍼 힘 한계를 올림
+                                if grip and real.gstate == "hold" and f_na is not None:
+                                    na_hold_t = d.time if na_hold_t is None else na_hold_t
+                                    if na_hold_base is None and d.time - na_hold_t > 0.3:
+                                        na_hold_base = float(f_na[2])
+                                    real.grip_w = NA_TRUE_GAIN * max(0.0, na_hold_base - float(f_na[2])) if na_hold_base is not None else 0.0
+                                else:
+                                    na_hold_t, na_hold_base = None, None
+                                    real.grip_w = 0.0
                         if stale and n % 1000 == 0:
                             print("주의: NeuralActuator 서버 응답 없음 -> 힘 0 (na/server.py 실행 확인)")
-                    elif na:
+                    elif na and tel is not None:   # 시뮬 텔레메트리 (실물 연결 실패 + na_weight면 tel 없음)
                         tel.accumulate(d)
                         if d.time >= next_na:
                             na.send(tel.features(d))
@@ -853,10 +955,16 @@ def main():
                         surf = None
                         # 윗면 렌더링은 큐브가 놓여 있을 때만 (2026-11-23, teleop_cube_20261123_203312.csv: 큐브가 턱 사이에 끼어
                         #  들려 올라가는 동안 손이 '큐브 윗면 아래'로 잡혀 위로 1.1~1.5N이 켜졌다가 꺼짐 = 들 때 덜컹/끊김)
-                        if GEO_SURFACE and force_src == "sim" and not grip and not lifted and h is not None:
+                        # (빈 장면이면 숨긴 큐브의 윗면은 쓰지 않음, 2026-12-14: 보이지 않는 큐브 윗면 8cm에서 힘이 섞일 수 있었음)
+                        if GEO_SURFACE and force_src == "sim" and not grip and not lifted and h is not None and not empty_scene:
                             top = cube_top_surface(d, cube_b, target)
                             if top is not None:
                                 surf = (top[0], top[1], K_HAND.get(level, k_h))
+                        # 실물 받침대 윗면 (2026-12-14, 사용자 "ㅈㄴ 떨리는데"): 시뮬 접촉력 방향으로 법선을 추정하면
+                        #  시뮬 로봇이 받침대에 부딪히는 채터링(접촉력 ±20N)으로 법선이 흔들려 Minverse 힘이 6~13Hz ±0.9N 떨림.
+                        #  받침대는 모양을 알므로 손이 윗면 위(가로세로 안)에 있으면 그 평면으로 바로 깊이를 잼
+                        if surf is None and platform_surface is not None and force_src == "sim" and not grip:
+                            surf = platform_surface(target)
                         f_cmd = contact.update(f_sim, d.site_xpos[tip_site].copy(), goal.copy(), hand_v, enable=on,
                                                hand=target.copy(), pen=pen, surface=surf)
                         f_cmd = f_cmd * min(1.0, d.time / 2.0)  # 시작 2초는 서서히 (스타일러스가 상자 밖에서 시작해도 갑자기 2N 안 나게)
@@ -888,6 +996,8 @@ def main():
                     # b 없이 들어도(큐브가 턱 사이에 끼어 들림, 203312) 무게는 느껴져야 함 -> 버튼 조건 뺌 (2026-11-23).
                     # 로봇이 큐브에 닿아 있지 않으면(떨어지는 중) w_z가 0이라 힘도 0
                     w_target = weight_gain * min(0.0, w_z) if (weight_gain > 0 and on and lifted) else 0.0
+                    if na_weight:   # 실물 무게 = NA 추정 (f_na: 로봇 좌표 N, b 누르는 동안만, 직전 기준 뺀 값)
+                        w_target = na_weight_gain * min(0.0, float(f_na[2])) if (on and grip and f_na is not None) else 0.0
                     w_out += np.clip(w_target - w_out, -WEIGHT_SLEW * m.opt.timestep, WEIGHT_SLEW * m.opt.timestep)
                     f_weight = contact.Rt @ np.array([0.0, 0.0, w_out]) * min(1.0, d.time / 2.0)
                     f_cmd = f_cmd + f_weight

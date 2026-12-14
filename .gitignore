@@ -23,6 +23,9 @@ cube_pkg/_*.xml
 .claude/settings.json
 .vscode/
 
+# MuJoCo 경고 로그
+MUJOCO_LOG.TXT
+
 # OS
 Thumbs.db
 desktop.ini

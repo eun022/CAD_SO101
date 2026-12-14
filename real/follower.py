@@ -32,6 +32,34 @@ GRIP_CONTACT_LOAD = 140     # 부하(0.1% 단위)가 이보다 크면 닿음. re
 GRIP_CONTACT_N = 3          # 연속 몇 주기 (약 50ms)
 GRIP_GRACE = 0.3            # 닫기 시작 후 이 시간은 판정 안 함 (출발 지연 4.5°를 닿음으로 오판, real_20261130_223655)
 GRIP_SQUEEZE = math.radians(2.5)     # 닿은 위치에서 더 조이는 양 (이 차이만큼만 모터가 밈)
+# NA 힘 조절 잡기 (2026-12-14, 사용자 선택): 말랑한 물체(속 빈 TPU)는 30%로 닫으면 부하가 빈손과 구분 안 될 만큼 약하게 버팀
+#  (grip_probe_soft_20261214_145129: 끝까지 납작) -> 닿음 감지로는 못 멈춤. 대신 그리퍼 힘 한계를 낮게(살살) 두고 닫힘 끝까지 명령
+#  = 힘 한계만큼만 쥠. 들어서 NA 무게(run.py가 grip_w로 넣음, 실제 무게 N)가 GRIP_FIRM_W를 GRIP_FIRM_T 넘게 넘으면 꽉 (한 번만, 놓을 때까지 유지)
+GRIP_ADAPT = True
+TQ_GRIP_SOFT = 150          # 0.1% 단위. 빈손으로 닫히는 데만 부하 약 108 (grip_probe_empty_20261214_144344) -> 남는 쥐는 힘 약 4%
+TQ_GRIP_FIRM = 240          # 그리퍼 과부하 보호: 25%(Overload_Torque) 넘게 2초면 20%로 줄임 (읽기 확인 2026-12-14) -> 그 아래로
+GRIP_FIRM_W = 0.5           # N (실제 무게 기준, 약 50g) - (2026-12-14 자동화 뒤로는 바닥값만) 잡은 직후 NA 흔들림 3시그마가 더 크면 그 값
+GRIP_FIRM_SIGMA = 3.0
+GRIP_FIRM_FLOOR = 0.2       # N, 흔들림을 너무 작게 잰 경우 바닥
+GRIP_NOISE_T = 0.5          # s, 잡은 뒤(run.py 기준 잡기 0.3초 뒤) 이 시간 동안 grip_w 흔들림을 잼
+GRIP_FIRM_T = 0.3           # s
+GRIP_STALL_LAG = math.radians(4)   # 살살 모드 '잡음' 판정: 명령보다 이만큼 덜 닫히고 거의 멈춤
+GRIP_EMPTY_DEG = 0.0        # 잡음 위치가 이보다 닫혔으면 빈손 (두 턱끼리 약 -4도에서 닿음)
+# 2026-12-14 1차 시험 (real_20261214_145737): 15%면 닿는 순간 그리퍼가 느려져 '잡음' 감지는 됨 (말랑 1934),
+#  그런데 계속 끝까지 명령해 8도 더 눌러 찌그러짐 -> 잡음 감지 위치에서 GRIP_SOFT_SQUEEZE만 더 조이고 멈춤, 꽉일 때만 GRIP_FIRM_SQUEEZE 더
+GRIP_SOFT_SQUEEZE = math.radians(1.0)
+GRIP_FIRM_SQUEEZE = math.radians(8.0)
+# 같은 시험: NA 무게 출력이 쥐기만 해도(받침대 위) -0.45~-0.7N, 들어도 0.1~0.2N만 더해짐 = 그리퍼 부하를 무게로 읽음 (학습 데이터의 지름길)
+#  -> b 누르는 동안 NA 입력의 그리퍼 채널(목표/위치/부하/속도/위치오차)을 b 직전 값으로 고정해 팔 관절만으로 무게를 보게 함
+NA_FREEZE_GRIP = True
+# 2026-12-14 2차 (real_20261214_150243, 사용자 "조금 찌그러짐"): 자유 닫힘 약 245카운트/s(+-20)에서 물체에 닿아 느려지기 시작(2006)부터
+#  '거의 멈춤' 판정(1931)까지 75카운트(6.6도) 눌림 -> 3주기 위치 차분 속도가 자유 닫힘 속도(중앙값)의 GRIP_SLOW_FRAC 밑으로 3주기면 잡음
+#  (같은 기록에 적용하면 1978에서 판정, 눌림 약 2.5도). 자유 속도를 못 재면(GRIP_SLOW_MIN 미만, 0.5초 전 닿음) 예전 '거의 멈춤' 판정
+GRIP_SLOW_FRAC = 0.78       # (안 씀, 기록용) 2026-12-14 사용자 "값 말고 자동으로" -> 아래 GRIP_SLOW_SIGMA
+GRIP_SLOW_SIGMA = 4.0       # 느려짐 = 자유 닫힘 속도 평균 - 4 x 표준편차 밑 (매번 그 잡기에서 잰 값)
+GRIP_SLOW_T0 = 0.5          # s, 이때부터 자유 닫힘 속도 수집 (출발 가속 뒤)
+GRIP_SLOW_MIN = 100         # 카운트/s
+NA_GRIP_IDX = [5, 11, 17, 23, 41]   # na_features 순서: goal pos load vel volt temp dq (각 6) 중 그리퍼
 
 
 class RealFollower:
@@ -51,13 +79,16 @@ class RealFollower:
         self.grip_btn = False
         self.na_tau = np.full(6, np.nan)   # run.py가 NA 응답마다 채움 (기록용)
         self.gstate, self.g_cmd, self.g_cnt, self.g_contact = "idle", None, 0, np.nan
+        self.grip_w = 0.0            # run.py가 넣는 NA 무게 추정 (실제 무게 N, 잡은 뒤 기준)
+        self.g_tq, self.g_firm, self.g_wt = TQ_GRIP, False, None
+        self.g_feat0 = None          # b 누른 순간 NA 입력 (그리퍼 채널 고정용)
         # 기록: data/real_<시각>.csv (50Hz, 상태 + 명령/실제 카운트 + 부하)
         os.makedirs(os.path.join(ROOT, "data"), exist_ok=True)
         self.log_path = os.path.join(ROOT, "data", time.strftime("real_%Y%m%d_%H%M%S.csv"))
         self._log = open(self.log_path, "w", encoding="utf-8")
         self._log.write("t,state," + ",".join(f"cmd_{n}" for n in NAMES) + "," + ",".join(f"pos_{n}" for n in NAMES)
                         + "," + ",".join(f"tgt_{n}" for n in NAMES) + ",grip_state,load_grip,grip_contact,"
-                        + ",".join(f"load_{n}" for n in NAMES[:5]) + "," + ",".join(f"natau_{n}" for n in NAMES) + "\n")
+                        + ",".join(f"load_{n}" for n in NAMES[:5]) + "," + ",".join(f"natau_{n}" for n in NAMES) + ",grip_tq,grip_w\n")
         self._t0 = time.time()
 
     # ---- 메인 루프에서 부르는 것 ----
@@ -66,8 +97,91 @@ class RealFollower:
         if grip_btn is not None:
             self.grip_btn = bool(grip_btn)
 
+    def _set_grip_tq(self, v):
+        if v == self.g_tq:
+            return
+        gid = self.bus.ids[5]
+        for _ in range(5):
+            try:
+                if self.bus.pk.write2ByteTxRx(self.bus.ph, gid, 48, int(v))[0] == 0:
+                    self.g_tq = v; return
+            except IndexError:
+                pass
+
+    def _grip_step_adapt(self, r):
+        """NA 힘 조절 잡기: 살살(TQ_GRIP_SOFT) 닫힘 끝까지 명령 -> 힘 한계만큼만 쥠, NA 무게가 크면 꽉(TQ_GRIP_FIRM)."""
+        if not self.grip_btn:
+            if self.gstate != "idle":
+                print("[실물 잡기] b 놓음 -> 그리퍼 엶 (시뮬레이션을 다시 따라감)")
+                self._set_grip_tq(TQ_GRIP)
+            self.gstate = "idle"; return None
+        pos = r[5]
+        if self.gstate == "idle":
+            self.gstate, self.g_cmd, self.g_cnt, self.g_contact = "closing", float(self.cmd_raw[5]), 0, np.nan
+            self.g_firm, self.g_wt = False, None
+            self.g_feat0 = self.feat.copy() if self.feat is not None else None
+            self.g_hist, self.g_vfree, self.g_slow = [], [], 0
+            self.g_wn, self.g_wn_t, self.g_wth = [], None, None
+            self._set_grip_tq(TQ_GRIP_SOFT)
+            self.g_t0 = time.time()
+            print(f"[실물 잡기] 살살 닫는 중 (힘 {TQ_GRIP_SOFT / 10:.0f}%) - 들어서 NA 무게가 {GRIP_FIRM_W}N 넘으면 꽉 ({TQ_GRIP_FIRM / 10:.0f}%)")
+        if self.gstate == "closing":
+            self.g_cmd = max(self.g_cmd - GRIP_CLOSE_RATE / C2R / HZ, self.grip_lo)   # 닫힘 끝 쪽으로 (쥐는 힘 <= 힘 한계)
+            lag = (pos - self.g_cmd) * C2R
+            vel = abs(self.bus.vel[5]) * C2R
+            hit = vel < GRIP_CONTACT_VEL and lag > GRIP_STALL_LAG
+            self.g_cnt = self.g_cnt + 1 if (hit and time.time() - self.g_t0 > GRIP_GRACE) else 0
+            # 느려짐 판정: 3주기 위치 차분 속도 vs 자유 닫힘 속도
+            tn = time.time() - self.g_t0
+            self.g_hist.append((tn, pos))
+            slow = False
+            if len(self.g_hist) > 3:
+                (t3, p3) = self.g_hist[-4]
+                v3 = (p3 - pos) / max(tn - t3, 1e-3)    # 닫는 방향 +
+                vf = float(np.mean(self.g_vfree)) if len(self.g_vfree) >= 10 else 0.0
+                vs = max(float(np.std(self.g_vfree)), 5.0) if len(self.g_vfree) >= 10 else 0.0   # 5카운트/s = 위치 양자화 바닥
+                v_th = vf - GRIP_SLOW_SIGMA * vs
+                if vf >= GRIP_SLOW_MIN:
+                    self.g_slow = self.g_slow + 1 if v3 < v_th else 0
+                    slow = self.g_slow >= GRIP_CONTACT_N
+                if tn > GRIP_SLOW_T0 and not (vf >= GRIP_SLOW_MIN and v3 < v_th):
+                    self.g_vfree.append(v3)
+            if self.g_cnt >= GRIP_CONTACT_N or slow:
+                qd = math.degrees(self.bus.raw_to_q(r)[5])
+                self.g_contact = pos
+                self.gstate = "empty" if qd < GRIP_EMPTY_DEG else "hold"
+                if self.gstate == "hold":   # 그 자리에서 조금만 더 조이고 멈춤 (더 닫지 않음)
+                    self.g_hold_t = time.time()
+                    self.g_cmd = max(pos - GRIP_SOFT_SQUEEZE / C2R, self.grip_lo)
+                print(f"[실물 잡기] {'빈손 (두 턱끼리 닿음)' if self.gstate == 'empty' else '잡음'} (그리퍼 {qd:.0f}도, 부하 {abs(self.bus.load[5]):.0f})")
+            elif self.g_cmd <= self.grip_lo and abs(pos - self.g_cmd) * C2R < math.radians(2):
+                self.gstate = "empty"; print("[실물 잡기] 끝까지 닫혔는데 닿은 게 없음 (빈손)")
+        elif self.gstate == "hold" and not self.g_firm:
+            # 잡은 뒤 첫 GRIP_NOISE_T초 grip_w(기준 잡힌 뒤 값)로 흔들림을 재서 문턱 = max(바닥, 3시그마)
+            if self.g_wth is None:
+                if time.time() - self.g_hold_t > 0.35:   # run.py가 잡은 0.3초 뒤 NA 기준을 잡은 다음부터
+                    self.g_wn.append(self.grip_w)
+                    self.g_wn_t = self.g_wn_t or time.time()
+                    if time.time() - self.g_wn_t > GRIP_NOISE_T:
+                        sd = float(np.std(self.g_wn)); mu = float(np.mean(self.g_wn))
+                        self.g_wth = max(GRIP_FIRM_FLOOR, mu + GRIP_FIRM_SIGMA * sd)
+                        print(f"[실물 잡기] 잡은 뒤 NA 흔들림 {sd:.2f}N -> 꽉 쥐는 문턱 {self.g_wth:.2f}N")
+                return self.g_cmd
+            if self.grip_w > self.g_wth:
+                self.g_wt = self.g_wt or time.time()
+                if time.time() - self.g_wt > GRIP_FIRM_T:
+                    self.g_firm = True
+                    self._set_grip_tq(TQ_GRIP_FIRM)
+                    self.g_cmd = max(self.g_contact - GRIP_FIRM_SQUEEZE / C2R, self.grip_lo)
+                    print(f"[실물 잡기] NA 무게 {self.grip_w:.2f}N -> 꽉 쥠 (힘 {TQ_GRIP_FIRM / 10:.0f}%)")
+            else:
+                self.g_wt = None
+        return self.g_cmd
+
     def _grip_step(self, r):
         """b를 누르는 동안 실물 그리퍼 명령 (닫는 방향 = 카운트 감소). 반환: 그리퍼 명령 카운트 또는 None(시뮬 따라감)."""
+        if GRIP_ADAPT:
+            return self._grip_step_adapt(r)
         if not self.grip_btn:
             if self.gstate != "idle":
                 print("[실물 잡기] b 놓음 -> 그리퍼 엶 (시뮬레이션을 다시 따라감)")
@@ -179,7 +293,10 @@ class RealFollower:
             if np.all(np.isfinite(r)):
                 self.q_real = bus.raw_to_q(r)
                 self.qd_real = bus.vel * C2R   # rad/s (부호 = 관절각과 같음, SIGN 모두 +1)
-                self.feat = bus.na_features(self.cmd_raw); self.feat_seq += 1
+                feat = bus.na_features(self.cmd_raw)
+                if NA_FREEZE_GRIP and self.gstate != "idle" and self.g_feat0 is not None:
+                    feat[NA_GRIP_IDX] = self.g_feat0[NA_GRIP_IDX]
+                self.feat = feat; self.feat_seq += 1
             if self.state in ("approach", "follow"):
                 fresh = self.target is not None and time.time() - self.t_target < STALE
                 goal = bus.clamp_safe(bus.q_to_raw(self.target)) if fresh else self.cmd_raw
@@ -221,7 +338,7 @@ class RealFollower:
                                 + "," + ",".join(f"{x:.0f}" for x in r) + "," + ",".join(f"{x:.0f}" for x in tgt)
                                 + f",{self.gstate},{bus.load[5]:.0f},{self.g_contact:.0f},"
                                 + ",".join(f"{x:.0f}" for x in bus.load[:5]) + ","
-                                + ",".join(f"{x:.4f}" for x in self.na_tau) + "\n")
+                                + ",".join(f"{x:.4f}" for x in self.na_tau) + f",{self.g_tq},{self.grip_w:.3f}\n")
             except Exception:
                 pass
             t_next += dt
